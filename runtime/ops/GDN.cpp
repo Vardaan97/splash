@@ -149,6 +149,9 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
+  // A capture splits the scan: fp32 stores and reloads the same state bits;
+  // bf16 rounds at every split, so an enabled retained grid can change its
+  // state numerics at those additional capture boundaries.
   uint32_t begin = 0;
   for (size_t index = 0; index <= captures.size(); ++index) {
     const bool last = index == captures.size();
