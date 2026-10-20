@@ -107,6 +107,19 @@ void testFamilies(const std::filesystem::path &fixtures) {
               inspect(dense.with(&SourceModel::record, "community/fine-tune", "community/other"))
                       .sourceIdentity != denseDescriptor.sourceIdentity,
           "the sources' identity is not the digest of the record naming them");
+  // Assemblies record the optional mask file's digest. Its presence and a
+  // same-size content change must isolate every draft recipe's identity.
+  const SourceModel mask = dense.with(&SourceModel::record, R"("version":1)",
+      R"("files":{"draft/mask_embedding.safetensors":{"bytes":512,"digest":"mask-a"}},"version":1)");
+  const auto maskDescriptor = inspect(mask);
+  const auto changedMask = inspect(mask.with(&SourceModel::record, "mask-a", "mask-b"));
+  for (const auto format : {model::DraftProjectionFormat::Af4g64, model::DraftProjectionFormat::Af8g64,
+                            model::DraftProjectionFormat::Bfloat16}) {
+    const auto identity = model::draftProjectionIdentity(maskDescriptor.sourceIdentity, format);
+    require(identity != model::draftProjectionIdentity(denseDescriptor.sourceIdentity, format) &&
+                identity != model::draftProjectionIdentity(changedMask.sourceIdentity, format),
+            "a mask embedding's presence or content did not isolate the draft recipe identity");
+  }
   require(inspect(dense.with(&SourceModel::record, R"("none")", R"("safetensors")")).visionSource ==
               model::VisionSource::Safetensors,
           "an MLX Qwen3.8-27B with its vision tower made another descriptor");
@@ -281,6 +294,14 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
             "draft config num_attention_heads mismatch: checkpoint 16, runtime 32"},
+           {&SourceModel::draft, R"("selector_rank": 256)", R"("selector_rank": 128)",
+            "draft config dflash_config selector_rank mismatch"},
+           {&SourceModel::draft, R"("block_size": 8)", R"("block_size": 4)",
+            "draft config dflash_config block_size is less than the 8 rows a cycle drafts"},
+           {&SourceModel::draft, R"("sliding_window": 2048)", R"("sliding_window": 4096)",
+            "draft config sliding_window mismatch"},
+           {&SourceModel::draft, R"("num_key_value_heads": 8)", R"("num_key_value_heads": 4)",
+            "draft config num_key_value_heads mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",

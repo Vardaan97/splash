@@ -1,14 +1,6 @@
-// A tiny DFlash2 draft checkpoint written into its block images, every byte
-// against independent oracles: each copied tensor as stored, and each
-// projection's planes the CPU reference's of the af4g64 rows
-// run_draft_preparation.py quantizes as MLX does (FIXTURE/expected). Then
-// the writer over memory of 0xFF bytes writes every byte, each image matches
-// its golden hash, again once the images are released and restored, and the
-// draft loader reads the images.
-//
-//   draft-preparation METALLIB FIXTURE GOLDENS
-// GOLDENS is dev/tests/fixtures/weight-goldens/goldens.json; its README says
-// how to update it.
+// Prepared draft images against independent native-row fixtures, retained
+// default goldens, poisoned padding, loader formats and release/restore.
+// Usage: draft-preparation METALLIB FIXTURE GOLDENS
 #include "GgufFixtures.hpp"
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
@@ -23,7 +15,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
+#include <utility>
 #include <vector>
 
 using namespace gguf_fixtures;
@@ -81,8 +76,12 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
     const Fmt f = Fmt(step.format);
     native.resize(size_t(step.rows) * rowBytes(f, uint32_t(step.columns)), 0);
     const Packed planes = repack(f, native, uint32_t(step.rows), uint32_t(step.columns), nullptr);
-    check(step.format == GGUF_FMT_AF4G64 && holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
-          plan.name + " " + step.sources.front().name + ": af4g64 planes of MLX's quantization");
+    check(holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta) &&
+              (planes.w1.empty() || holds(image, step.plane1, planes.w1)),
+          plan.name + " " + step.sources.front().name + ": exact packed planes of independent native rows");
+    std::vector<uint8_t> actual(native.size(), 0xFF);
+    model::readRepackRows(step, 0, step.rows, actual.data());
+    check(actual == native, plan.name + ": CPU preparation equals the independent native rows");
   }
 }
 
@@ -92,7 +91,8 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
 // take it, the lane's anchor row as the table gave it. An embedding of
 // another shape is refused.
 void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root,
-                        const model::DFlashDraftLayout &layout) {
+                        const model::DFlashDraftLayout &layout, model::DraftProjectionFormat format,
+                        const char *expectedDirectory) {
   const splash::test::TemporaryDirectory directory("splash-draft-mask");
   for (const auto &entry : std::filesystem::directory_iterator(root))
     if (entry.path().extension() == ".safetensors")
@@ -106,11 +106,38 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
   const std::filesystem::path path = directory.path() / "mask_embedding.safetensors";
   splash::test::writeSyntheticShard(path, {{"mask_embedding", "BF16", {layout.hiddenSize}, mask}});
   model::WeightImages images(backend, "mask fixture");
-  model::DraftCheckpointLoader loader(backend, images, directory.path(), layout);
+  model::DraftCheckpointLoader loader(backend, images, directory.path(), layout, format);
   check(loader.hasMaskEmbedding(), "the loader finds the mask embedding the checkpoint ships");
   const model::DFlashDraftWeights draft = model::loadDFlashDraftWeights(backend, loader, layout);
   check(draft.maskEmbedding && bytesOf(model::contentsOf(draft.maskEmbedding)) == mask,
         "the draft reads the mask embedding as shipped");
+  const model::SafetensorsCheckpoint checkpoint(directory.path()), expected(root / expectedDirectory);
+  const auto plans = model::planDraftImages(checkpoint, layout, format);
+  const auto &copies = plans.back().copies;
+  check(copies.size() >= 3 && copies.back().source.name == model::kDraftMaskEmbedding &&
+            copies[copies.size() - 2].source.name == "candidate_selector.successor_codebook" &&
+            copies[copies.size() - 3].source.name == "candidate_selector.predecessor_codebook" &&
+            copies.back().destination >= copies[copies.size() - 2].destination +
+                                             copies[copies.size() - 2].source.rowBytes,
+        "model.bin appends the mask embedding after both selector codebooks");
+  const auto contents = images.contents();
+  uint64_t plannedBytes = 0;
+  std::vector<std::vector<uint8_t>> loaded;
+  for (size_t index = 0; index < plans.size(); ++index) {
+    plannedBytes += plans[index].bytes;
+    loaded.push_back(bytesOf(contents[index].bytes));
+    checkImage(loaded.back(), plans[index], checkpoint, expected);
+    check(draft.files[index].contentIdentity == model::draftProjectionIdentity("mask fixture", format),
+          "the mask-bearing draft keeps its captured recipe identity");
+  }
+  check(draft.actualAllocatedBytes == plannedBytes &&
+            plannedBytes == model::draftImageBytes(directory.path(), layout, format),
+        "mask-bearing planner and loader byte totals agree");
+  images.release();
+  while (!images.restore(splash::test::admitAll)) {
+  }
+  for (size_t index = 0; index < loaded.size(); ++index)
+    check(bytesOf(images.contents()[index].bytes) == loaded[index], "mask-bearing draft image restored exactly");
   // Two lanes of poisoned draft input rows.
   const uint32_t lanes = 2, rows = lanes * SPLASH_TARGET_VERIFY_ROWS;
   const auto input =
@@ -132,7 +159,7 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
   bool refused = false;
   try {
     const model::SafetensorsCheckpoint checkpoint(directory.path());
-    static_cast<void>(model::planDraftImages(checkpoint, layout));
+    static_cast<void>(model::planDraftImages(checkpoint, layout, format));
   } catch (const std::exception &error) {
     refused = std::string_view(error.what()).find("mask_embedding") != std::string_view::npos;
   }
@@ -151,14 +178,25 @@ int main(int argc, char **argv) {
     const Goldens hashes = goldens(argv[3], @"draft_images");
     MetalBackend backend(argv[1]);
     const model::DFlashDraftLayout layout = tinyDraftLayout();
-    guarded("draft preparation", [&] {
+    const auto checkFormat = [&](model::DraftProjectionFormat format, const std::filesystem::path &fixture,
+                                 const char *expectedDirectory) {
+    guarded(std::string("draft preparation ") + std::string(model::draftProjectionFormatName(format)), [&] {
       model::WeightImages images(backend, "fixture");
-      model::DraftCheckpointLoader loader(backend, images, root, layout);
+      model::DraftCheckpointLoader loader(backend, images, fixture, layout, format);
       const model::DFlashDraftWeights draft = model::loadDFlashDraftWeights(backend, loader, layout);
-      const model::SafetensorsCheckpoint checkpoint(root), expected(root / "expected");
-      const std::vector<model::gguf::Image> plans = model::planDraftImages(checkpoint, layout);
+      const model::SafetensorsCheckpoint checkpoint(fixture), expected(fixture / expectedDirectory);
+      const std::vector<model::gguf::Image> plans = model::planDraftImages(checkpoint, layout, format);
       const auto contents = images.contents();
       check(contents.size() == plans.size(), "the draft loads every planned image");
+      uint64_t plannedBytes = 0;
+      for (const auto &plan : plans) plannedBytes += plan.bytes;
+      uint64_t declaredBytes = 0;
+      for (const auto &file : draft.files) {
+        declaredBytes += file.declaredBytes;
+        check(file.contentIdentity == model::draftProjectionIdentity("fixture", format), "per-image recipe identity");
+      }
+      check(draft.actualAllocatedBytes == plannedBytes && declaredBytes == plannedBytes &&
+                plannedBytes == model::draftImageBytes(fixture, layout, format), "planner/loader byte totals agree");
       std::vector<std::vector<uint8_t>> loaded;
       for (size_t index = 0; index < plans.size(); ++index) {
         const auto &image = contents[index];
@@ -168,19 +206,29 @@ int main(int argc, char **argv) {
         std::memset(buffer.contents(), 0xFF, plans[index].bytes);
         model::writeGgufImage(backend, buffer, plans[index]);
         check(bytesOf(model::contentsOf(buffer)) == loaded.back(), plans[index].name + ": every byte written");
-        checkGolden(hashes, std::string(image.component), image.bytes, std::string(image.component) + ": golden");
+        for (const auto &fill : plans[index].fills)
+          check(holds(loaded.back(), fill.offset, fill.bytes), "every descriptor has its planned bytes");
+        if (format == model::DraftProjectionFormat::Af4g64)
+          checkGolden(hashes, std::string(image.component), image.bytes, std::string(image.component) + ": golden");
       }
+      const char *environment = std::getenv("SPLASH_DFLASH_PROJECTION_FORMAT");
+      const std::optional<std::string> original = environment ? std::optional<std::string>(environment) : std::nullopt;
+      // Restoration must use the captured recipe even after the environment
+      // changes to a different valid selection.
+      setenv("SPLASH_DFLASH_PROJECTION_FORMAT",
+             format == model::DraftProjectionFormat::Af4g64 ? "bf16" : "af4g64", 1);
       images.release();
       while (!images.restore(splash::test::admitAll)) {
       }
       for (size_t index = 0; index < loaded.size(); ++index)
         check(bytesOf(images.contents()[index].bytes) == loaded[index],
               std::string(images.contents()[index].component) + ": restored");
-      // The draft loader reads every projection as one af4g64 segment of the
-      // layout's sizes.
-      const auto projection = [](const ops::Projection &p, uint32_t n, uint32_t k) {
+      if (original) setenv("SPLASH_DFLASH_PROJECTION_FORMAT", original->c_str(), 1);
+      else unsetenv("SPLASH_DFLASH_PROJECTION_FORMAT");
+      // Every loaded projection keeps the captured format and trained sizes.
+      const auto projection = [&](const ops::Projection &p, uint32_t n, uint32_t k) {
         return p.outputSize == n && p.inputSize == k && p.blocks().segments.size() == 1 &&
-               p.blocks().segments.front().formatId == GGUF_FMT_AF4G64;
+               p.blocks().segments.front().formatId == model::draftProjectionFormatId(format);
       };
       bool read = draft.layers.size() == layout.layers && draft.files.size() == layout.layers + 1 &&
                   projection(draft.contextProjection, layout.hiddenSize, layout.targetHiddenSize()) &&
@@ -189,10 +237,23 @@ int main(int argc, char **argv) {
         read = read && projection(layer.attentionDynamic, layout.dynamicSize, layout.hiddenSize) &&
                projection(layer.qkvProjection, layout.qkvSize, layout.hiddenSize) &&
                projection(layer.outputProjection, layout.hiddenSize, layout.attentionSize) &&
+               projection(layer.mlpDynamic, layout.dynamicSize, layout.hiddenSize) &&
+               projection(layer.gateProjection, layout.intermediateSize, layout.hiddenSize) &&
+               projection(layer.upProjection, layout.intermediateSize, layout.hiddenSize) &&
                projection(layer.downProjection, layout.hiddenSize, layout.intermediateSize);
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
-    guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
+    };
+    checkFormat(model::DraftProjectionFormat::Af4g64, root, "expected");
+    checkFormat(model::DraftProjectionFormat::Bfloat16, root, "expected-bf16");
+    checkFormat(model::DraftProjectionFormat::Af8g64, root, "expected-af8g64");
+    checkFormat(model::DraftProjectionFormat::Bfloat16, root / "bf16-extremes", "expected-bf16");
+    for (const auto &[format, expected] :
+         {std::pair{model::DraftProjectionFormat::Af4g64, "expected"},
+          std::pair{model::DraftProjectionFormat::Af8g64, "expected-af8g64"},
+          std::pair{model::DraftProjectionFormat::Bfloat16, "expected-bf16"}})
+      guarded(std::string("draft mask embedding ") + std::string(model::draftProjectionFormatName(format)),
+              [&] { checkMaskEmbedding(backend, root, layout, format, expected); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);
     return failures ? 1 : 0;

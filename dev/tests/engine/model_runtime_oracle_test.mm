@@ -3912,6 +3912,9 @@ int main(int argc, char **argv) {
         maxContext = static_cast<uint32_t>(parsed);
       } else fail("unknown model-runtime-oracle option");
     }
+    const char *projectionFormat = std::getenv("SPLASH_DFLASH_PROJECTION_FORMAT");
+    const auto draftFormat = engine::parseDraftProjectionFormat(
+        projectionFormat ? std::optional<std::string_view>(projectionFormat) : std::nullopt);
     metal::MetalBackend backend(argv[1]);
     const auto &device = backend.capabilities();
     if (const auto error = device.validationError())
@@ -3919,7 +3922,10 @@ int main(int argc, char **argv) {
     const uint64_t hostReserveBytes =
         EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
     const std::filesystem::path modelRoot(argv[2]);
-    const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    descriptor.draftProjectionFormat = draftFormat;
+    model::requireDraftProjectionGeometry(descriptor.draft, draftFormat);
+    std::cout << "draft_projection_format=" << model::draftProjectionFormatName(draftFormat) << '\n';
     // Production's weight byte count with a different bound. Production checks
     // it only against the Metal hard budget, then guards host headroom at every
     // Metal operation while loading. This oracle has no such guard, so the
